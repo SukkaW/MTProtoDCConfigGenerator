@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Ipv6Addr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -550,6 +550,20 @@ fn ipv4_string(value: u32) -> String {
     )
 }
 
+// help.getConfig returns fully expanded IPv6 literals
+// ("2001:0b28:f23d:f001:0000:0000:0000:000a") while the bootstrap table and
+// official clients use the compressed form ("2001:b28:f23d:f001::a"). Both
+// spellings denote the same endpoint, so every address is reduced to the
+// RFC 5952 canonical form before it is compared or written out. Addresses that
+// do not parse as IPv6 (every IPv4 literal, and any hostname Telegram might
+// start returning) are passed through untouched.
+fn normalize_ip(ip: &str) -> String {
+    match ip.parse::<Ipv6Addr>() {
+        Ok(address) => address.to_string(),
+        Err(_) => ip.to_owned(),
+    }
+}
+
 fn read_backup_endpoint(
     reader: &mut TlReader<'_>,
     dc_id: i32,
@@ -760,6 +774,8 @@ fn merge_endpoint(
     let options = config["options"]
         .as_array_mut()
         .ok_or_else(|| "Generated config has no DC options array".to_string())?;
+    let ip = normalize_ip(ip);
+    let ip = ip.as_str();
     let encoded_secret = secret.map(|value| BASE64.encode(value));
     let functional_flags =
         DC_OPTION_FLAG_MEDIA_ONLY | DC_OPTION_FLAG_TCPO_ONLY | DC_OPTION_FLAG_CDN;
@@ -767,7 +783,7 @@ fn merge_endpoint(
 
     for option in options.iter_mut() {
         if option_i32(option, "id") != Some(dc_id)
-            || option["ip"].as_str() != Some(ip)
+            || option["ip"].as_str().map(normalize_ip).as_deref() != Some(ip)
             || option_i32(option, "port") != Some(port as i32)
         {
             continue;
@@ -780,6 +796,9 @@ fn merge_endpoint(
         if existing_secret != encoded_secret.as_deref() {
             continue;
         }
+        // Rewrite the address as well: the stored option may carry the expanded
+        // spelling that help.getConfig returned for this same endpoint.
+        option["ip"] = Value::from(ip);
         option["flags"] =
             Value::from(existing_flags | endpoint_flags(ip, encoded_secret.is_some()));
         matched = true;
@@ -809,7 +828,7 @@ fn deduplicate_options(config: &mut Value) -> GeneratorResult<usize> {
     options.retain(|option| {
         let key = (
             option_i32(option, "id"),
-            option["ip"].as_str().map(str::to_owned),
+            option["ip"].as_str().map(normalize_ip),
             option_i32(option, "port"),
             option_i32(option, "flags"),
             option["secret"].as_str().map(str::to_owned),
@@ -1160,7 +1179,7 @@ fn parse_config(body: &[u8]) -> GeneratorResult<Value> {
         }
         let mut option = json!({
             "id": dc_id,
-            "ip": ip,
+            "ip": normalize_ip(&ip),
             "port": port,
             "flags": flags,
         });
@@ -1464,6 +1483,57 @@ mod tests {
                 && option["ip"] == "2001:b28:f23f:f005::a"
                 && option["flags"] == DC_OPTION_FLAG_STATIC | DC_OPTION_FLAG_IPV6
         }));
+    }
+
+    #[test]
+    fn normalizes_ipv6_and_passes_other_addresses_through() {
+        assert_eq!(
+            normalize_ip("2001:0b28:f23d:f001:0000:0000:0000:000a"),
+            "2001:b28:f23d:f001::a"
+        );
+        assert_eq!(
+            normalize_ip("2001:b28:f23d:f001::a"),
+            "2001:b28:f23d:f001::a"
+        );
+        assert_eq!(normalize_ip("149.154.175.50"), "149.154.175.50");
+    }
+
+    #[test]
+    fn merges_expanded_and_compressed_ipv6_into_one_option() {
+        // help.getConfig spells this address out in full; BOOTSTRAP_ENDPOINTS
+        // carries the compressed spelling of the very same endpoint.
+        let mut config = json!({
+            "options": [
+                {
+                    "id": 1,
+                    "ip": "2001:0b28:f23d:f001:0000:0000:0000:000a",
+                    "port": 443,
+                    "flags": DC_OPTION_FLAG_IPV6
+                }
+            ]
+        });
+
+        let (_, bootstrap_added, _) = merge_fallback_endpoints(&mut config, &[]).unwrap();
+        let options = config["options"].as_array().unwrap();
+        let matching: Vec<&Value> = options
+            .iter()
+            .filter(|option| option["id"] == 1 && option["ip"] == "2001:b28:f23d:f001::a")
+            .collect();
+
+        // The DC 1 IPv6 seed must fold into the existing option rather than
+        // being appended as a second spelling of the same endpoint.
+        assert_eq!(matching.len(), 1);
+        assert_eq!(
+            matching[0]["flags"],
+            Value::from(DC_OPTION_FLAG_IPV6 | DC_OPTION_FLAG_STATIC)
+        );
+        assert!(
+            !options
+                .iter()
+                .any(|option| option["ip"] == "2001:0b28:f23d:f001:0000:0000:0000:000a")
+        );
+        // Only the four remaining IPv6 seeds and the six IPv4 seeds are new.
+        assert_eq!(bootstrap_added, BOOTSTRAP_ENDPOINTS.len() - 1);
     }
 
     #[test]
